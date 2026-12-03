@@ -48,6 +48,9 @@ type NATSStoreConfig struct {
 	SubjectPrefix string
 	// Timeout for each JetStream operation (default 5s)
 	Timeout time.Duration
+	// ClientPort, if non-zero, makes the embedded server listen on this port
+	// so external tools (e.g. `nats` CLI) can connect. Zero means no network listener.
+	ClientPort int
 }
 
 // NewNATSStore returns an EventStore backed by JetStream. The stream is created
@@ -88,15 +91,18 @@ func NewNATSStore(js jetstream.JetStream, cfg NATSStoreConfig) (*natsStore, erro
 }
 
 // NewEmbeddedNATSStore runs a JetStream-enabled NATS server inside this process,
-// persisting to storeDir, and returns a store connected to it in-process. The
-// server opens no network port. Call Close to shut it down.
+// persisting to storeDir, and returns a store connected to it in-process. Set
+// ClientPort in cfg to expose a network port for external tools. Call Close to
+// shut it down.
 func NewEmbeddedNATSStore(storeDir string, cfg NATSStoreConfig) (*natsStore, error) {
-	srv, err := server.NewServer(&server.Options{
+	opts := &server.Options{
 		JetStream:  true,
 		StoreDir:   storeDir,
-		DontListen: true,
+		DontListen: cfg.ClientPort == 0,
+		Port:       cfg.ClientPort,
 		NoSigs:     true,
-	})
+	}
+	srv, err := server.NewServer(opts)
 	if err != nil {
 		return nil, fmt.Errorf("nats server: %w", err)
 	}
