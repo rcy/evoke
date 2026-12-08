@@ -145,6 +145,13 @@ func (s *natsStore) Close() error {
 	return nil
 }
 
+// JetStream returns the store's JetStream context, so callers can use other
+// JetStream features (key-value, object store) on the same connection. This
+// is the only way to reach an embedded server that has no network listener.
+func (s *natsStore) JetStream() jetstream.JetStream {
+	return s.js
+}
+
 func (s *natsStore) RegisterPublisher(publisher RecordedEventPublisher) {
 	s.publishers = append(s.publishers, publisher)
 }

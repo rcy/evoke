@@ -1,6 +1,7 @@
 package evoke
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -198,5 +199,26 @@ func TestEmbeddedNATSStore(t *testing.T) {
 	}
 	if ev, ok := recs[0].Event.(testOpened); !ok || ev.Name != "a" {
 		t.Errorf("rec 0: got %#v", recs[0].Event)
+	}
+}
+
+func TestEmbeddedNATSStoreJetStream(t *testing.T) {
+	store, err := NewEmbeddedNATSStore(t.TempDir(), NATSStoreConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	obs, err := store.JetStream().CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: "files"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := obs.PutString(ctx, "hello", "world"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := obs.GetString(ctx, "hello")
+	if err != nil || got != "world" {
+		t.Fatalf("got %q, %v", got, err)
 	}
 }
