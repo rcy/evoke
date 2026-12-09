@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -37,8 +39,9 @@ type natsStore struct {
 	publishers []RecordedEventPublisher
 
 	// set when the store owns an embedded server; see NewEmbeddedNATSStore
-	nc  *nats.Conn
-	srv *server.Server
+	nc   *nats.Conn
+	srv  *server.Server
+	lock *os.File
 }
 
 type NATSStoreConfig struct {
@@ -51,7 +54,16 @@ type NATSStoreConfig struct {
 	// ClientPort, if non-zero, makes the embedded server listen on this port
 	// so external tools (e.g. `nats` CLI) can connect. Zero means no network listener.
 	ClientPort int
+	// LockWait is how long NewEmbeddedNATSStore waits for another process
+	// to release the store directory, such as a previous run still shutting
+	// down. Zero means fail at once with ErrStoreLocked.
+	LockWait time.Duration
 }
+
+// ErrStreamStalled is returned when reading stops short of the messages the
+// stream reported. It usually means the stream's state no longer matches its
+// stored messages, as when two processes wrote the same store directory.
+var ErrStreamStalled = errors.New("evoke: stream stopped delivering messages")
 
 // NewNATSStore returns an EventStore backed by JetStream. The stream is created
 // if it does not exist; an existing stream is used as-is and must capture
@@ -94,7 +106,26 @@ func NewNATSStore(js jetstream.JetStream, cfg NATSStoreConfig) (*natsStore, erro
 // persisting to storeDir, and returns a store connected to it in-process. Set
 // ClientPort in cfg to expose a network port for external tools. Call Close to
 // shut it down.
+//
+// Only one process may use storeDir at a time: it is locked until Close, and
+// opening it while locked fails with ErrStoreLocked after cfg.LockWait.
 func NewEmbeddedNATSStore(storeDir string, cfg NATSStoreConfig) (*natsStore, error) {
+	lock, err := lockStoreDir(storeDir, cfg.LockWait)
+	if err != nil {
+		return nil, err
+	}
+	s, err := newEmbeddedNATSStore(storeDir, cfg)
+	if err != nil {
+		if lock != nil {
+			_ = lock.Close()
+		}
+		return nil, err
+	}
+	s.lock = lock
+	return s, nil
+}
+
+func newEmbeddedNATSStore(storeDir string, cfg NATSStoreConfig) (*natsStore, error) {
 	opts := &server.Options{
 		JetStream:  true,
 		StoreDir:   storeDir,
@@ -132,8 +163,9 @@ func NewEmbeddedNATSStore(storeDir string, cfg NATSStoreConfig) (*natsStore, err
 	return nil, err
 }
 
-// Close shuts down the embedded server, if this store owns one. A store made
-// with NewNATSStore does not own its connection, so Close does nothing.
+// Close shuts down the embedded server, if this store owns one, and then
+// releases its directory. A store made with NewNATSStore does not own its
+// connection, so Close does nothing.
 func (s *natsStore) Close() error {
 	if s.nc != nil {
 		s.nc.Close()
@@ -141,6 +173,11 @@ func (s *natsStore) Close() error {
 	if s.srv != nil {
 		s.srv.Shutdown()
 		s.srv.WaitForShutdown()
+	}
+	if s.lock != nil {
+		err := s.lock.Close()
+		s.lock = nil
+		return err
 	}
 	return nil
 }
@@ -303,14 +340,23 @@ func (s *natsStore) read(cfg jetstream.OrderedConsumerConfig, fn func(RecordedEv
 
 	// Next blocks indefinitely; stop the iterator if no message arrives within
 	// the timeout so a stalled read surfaces as an error instead of a hang.
-	watchdog := time.AfterFunc(s.timeout, iter.Stop)
+	var stalled atomic.Bool
+	watchdog := time.AfterFunc(s.timeout, func() {
+		stalled.Store(true)
+		iter.Stop()
+	})
 	defer watchdog.Stop()
 
+	var got uint64
 	for {
 		msg, err := iter.Next()
+		if err != nil && stalled.Load() {
+			return fmt.Errorf("%w: got %d of %d messages, then none for %s", ErrStreamStalled, got, info.NumPending, s.timeout)
+		}
 		if err != nil {
 			return fmt.Errorf("Next: %w", err)
 		}
+		got++
 		watchdog.Reset(s.timeout)
 		meta, err := msg.Metadata()
 		if err != nil {

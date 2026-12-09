@@ -6,9 +6,16 @@ import (
 	"reflect"
 )
 
+// RegisterEvent makes events of ctor's type decodable. ctor may be a value
+// or a pointer to one; only its type is used. Each decode gets a new value,
+// so events can be loaded concurrently.
 func RegisterEvent[T Event](er EventRegisterer, ctor T) {
+	t := reflect.TypeOf(ctor)
+	if t.Kind() == reflect.Ptr {
+		t = t.Elem()
+	}
 	er.registerEvent(TypeName(ctor), func() Event {
-		return ctor
+		return reflect.New(t).Interface()
 	})
 }
 
