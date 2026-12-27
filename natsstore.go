@@ -5,14 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 )
@@ -37,11 +35,6 @@ type natsStore struct {
 	prefix     string
 	timeout    time.Duration
 	publishers []RecordedEventPublisher
-
-	// set when the store owns an embedded server; see NewEmbeddedNATSStore
-	nc   *nats.Conn
-	srv  *server.Server
-	lock *os.File
 }
 
 type NATSStoreConfig struct {
@@ -51,18 +44,11 @@ type NATSStoreConfig struct {
 	SubjectPrefix string
 	// Timeout for each JetStream operation (default 5s)
 	Timeout time.Duration
-	// ClientPort, if non-zero, makes the embedded server listen on this port
-	// so external tools (e.g. `nats` CLI) can connect. Zero means no network listener.
-	ClientPort int
-	// LockWait is how long NewEmbeddedNATSStore waits for another process
-	// to release the store directory, such as a previous run still shutting
-	// down. Zero means fail at once with ErrStoreLocked.
-	LockWait time.Duration
 }
 
 // ErrStreamStalled is returned when reading stops short of the messages the
 // stream reported. It usually means the stream's state no longer matches its
-// stored messages, as when two processes wrote the same store directory.
+// stored messages.
 var ErrStreamStalled = errors.New("evoke: stream stopped delivering messages")
 
 // NewNATSStore returns an EventStore backed by JetStream. The stream is created
@@ -102,89 +88,8 @@ func NewNATSStore(js jetstream.JetStream, cfg NATSStoreConfig) (*natsStore, erro
 	}, nil
 }
 
-// NewEmbeddedNATSStore runs a JetStream-enabled NATS server inside this process,
-// persisting to storeDir, and returns a store connected to it in-process. Set
-// ClientPort in cfg to expose a network port for external tools. Call Close to
-// shut it down.
-//
-// Only one process may use storeDir at a time: it is locked until Close, and
-// opening it while locked fails with ErrStoreLocked after cfg.LockWait.
-func NewEmbeddedNATSStore(storeDir string, cfg NATSStoreConfig) (*natsStore, error) {
-	lock, err := lockStoreDir(storeDir, cfg.LockWait)
-	if err != nil {
-		return nil, err
-	}
-	s, err := newEmbeddedNATSStore(storeDir, cfg)
-	if err != nil {
-		if lock != nil {
-			_ = lock.Close()
-		}
-		return nil, err
-	}
-	s.lock = lock
-	return s, nil
-}
-
-func newEmbeddedNATSStore(storeDir string, cfg NATSStoreConfig) (*natsStore, error) {
-	opts := &server.Options{
-		JetStream:  true,
-		StoreDir:   storeDir,
-		DontListen: cfg.ClientPort == 0,
-		Port:       cfg.ClientPort,
-		NoSigs:     true,
-	}
-	srv, err := server.NewServer(opts)
-	if err != nil {
-		return nil, fmt.Errorf("nats server: %w", err)
-	}
-	go srv.Start()
-	if !srv.ReadyForConnections(10 * time.Second) {
-		srv.Shutdown()
-		return nil, errors.New("embedded nats server not ready")
-	}
-
-	nc, err := nats.Connect("", nats.InProcessServer(srv))
-	if err != nil {
-		srv.Shutdown()
-		return nil, fmt.Errorf("nats connect: %w", err)
-	}
-
-	js, err := jetstream.New(nc)
-	if err == nil {
-		var s *natsStore
-		s, err = NewNATSStore(js, cfg)
-		if err == nil {
-			s.nc, s.srv = nc, srv
-			return s, nil
-		}
-	}
-	nc.Close()
-	srv.Shutdown()
-	return nil, err
-}
-
-// Close shuts down the embedded server, if this store owns one, and then
-// releases its directory. A store made with NewNATSStore does not own its
-// connection, so Close does nothing.
-func (s *natsStore) Close() error {
-	if s.nc != nil {
-		s.nc.Close()
-	}
-	if s.srv != nil {
-		s.srv.Shutdown()
-		s.srv.WaitForShutdown()
-	}
-	if s.lock != nil {
-		err := s.lock.Close()
-		s.lock = nil
-		return err
-	}
-	return nil
-}
-
 // JetStream returns the store's JetStream context, so callers can use other
-// JetStream features (key-value, object store) on the same connection. This
-// is the only way to reach an embedded server that has no network listener.
+// JetStream features (key-value, object store) on the same connection.
 func (s *natsStore) JetStream() jetstream.JetStream {
 	return s.js
 }

@@ -1,7 +1,6 @@
 package evoke
 
 import (
-	"context"
 	"testing"
 	"time"
 
@@ -158,67 +157,5 @@ func TestNATSStoreManyEvents(t *testing.T) {
 		if rec.Sequence != int64(i+1) {
 			t.Fatalf("rec %d: sequence %d", i, rec.Sequence)
 		}
-	}
-}
-
-func TestEmbeddedNATSStore(t *testing.T) {
-	dir := t.TempDir()
-	a := uuid.New()
-
-	open := func() *natsStore {
-		store, err := NewEmbeddedNATSStore(dir, NATSStoreConfig{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		RegisterEvent(store, &testOpened{})
-		RegisterEvent(store, &testRenamed{})
-		return store
-	}
-
-	store := open()
-	store.MustRecord(a, []Event{testOpened{Name: "a"}, testRenamed{Name: "a2"}})
-	if err := store.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	// reopen from the same directory: events persisted, sequence continues
-	store = open()
-	defer store.Close()
-
-	store.MustRecord(a, []Event{testRenamed{Name: "a3"}})
-
-	recs, err := store.LoadStream(a)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(recs) != 3 {
-		t.Fatalf("got %d events, want 3", len(recs))
-	}
-	if recs[2].Sequence != 3 {
-		t.Errorf("sequence %d, want 3", recs[2].Sequence)
-	}
-	if ev, ok := recs[0].Event.(testOpened); !ok || ev.Name != "a" {
-		t.Errorf("rec 0: got %#v", recs[0].Event)
-	}
-}
-
-func TestEmbeddedNATSStoreJetStream(t *testing.T) {
-	store, err := NewEmbeddedNATSStore(t.TempDir(), NATSStoreConfig{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-
-	ctx := context.Background()
-	obs, err := store.JetStream().CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: "files"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := obs.PutString(ctx, "hello", "world"); err != nil {
-		t.Fatal(err)
-	}
-	got, err := obs.GetString(ctx, "hello")
-	if err != nil || got != "world" {
-		t.Fatalf("got %q, %v", got, err)
 	}
 }
